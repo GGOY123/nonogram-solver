@@ -1087,7 +1087,7 @@ class Solver {
       for (let y = 0; y < H; y++) {
         if (this.work >= this.budget) return 'budget';
         setWeights(this.rowCells[y], mc, W);
-        this.work += 2 * this.dpCost(W, p.rows[y].length);
+        this.work += 4 * this.dpCost(W, p.rows[y].length);
         const r = weightedDP(wf, we, p.rows[y], W);
         if (!r) return 'contradiction';
         for (let x = 0; x < W; x++) {
@@ -1102,7 +1102,7 @@ class Solver {
       for (let x = 0; x < W; x++) {
         if (this.work >= this.budget) return 'budget';
         setWeights(this.colCells[x], mr, H);
-        this.work += 2 * this.dpCost(H, p.cols[x].length);
+        this.work += 4 * this.dpCost(H, p.cols[x].length);
         const r = weightedDP(wf, we, p.cols[x], H);
         if (!r) return 'contradiction';
         for (let y = 0; y < H; y++) {
@@ -1152,6 +1152,7 @@ class Solver {
       const survivors = [];
       for (const pl of placements) {
         if (this.work >= this.budget) return 'budget';
+        this.work += 3000; // placement grid + agreement scan overhead
         const child = g.slice();
         const dr = new Set(), dc = new Set();
         for (let i = 0; i < pl.length; i++) {
@@ -1188,6 +1189,9 @@ class Solver {
   searchBP(g, dirtyRows, dirtyCols, mr, mc, prior, depth, params) {
     const { W } = this;
     if (this.work >= this.budget) return null;
+    // Node overhead (belief arrays, candidate sort, BP refresh transcendentals) is not
+    // in the DP charges; charge it so work budgets stay time-true at small batch caps.
+    this.work += 40000;
     const st = this.propagate(g, dirtyRows, dirtyCols);
     if (st === 'solved') return g;
     if (st !== 'stuck') return null;
@@ -1287,6 +1291,7 @@ class Solver {
       for (const { cell } of cells) {
         if (g[cell] !== UNK) continue;
         if (this.work >= this.budget) return 'budget';
+        this.work += 3000; // trial grids + agreement scan overhead, not in DP charges
         const a = this.trial(g, cell, FIL);
         if (a.status === 'solved') { g.set(a.grid); return 'solved'; }
         if (a.status === 'budget') return 'budget';
@@ -1609,13 +1614,13 @@ class Solver {
       // Rows sampled with column-message fields; columns with row-message fields.
       for (let y = 0; y < H; y++) {
         for (let x = 0; x < W; x++) { const l = clamp(beta * this.mc0[y * W + x], -9, 9); wf[x] = Math.min(1, Math.exp(l)); we[x] = Math.min(1, Math.exp(-l)); }
-        this.work += 2 * this.dpCost(W, p.rows[y].length);
+        this.work += 4 * this.dpCost(W, p.rows[y].length);
         const pl = this.samplePlacement(wf, we, p.rows[y], W, rng);
         if (pl) for (let x = 0; x < W; x++) g[y * W + x] = pl[x];
       }
       for (let x = 0; x < W; x++) {
         for (let y = 0; y < H; y++) { const l = clamp(beta * this.mr0[y * W + x], -9, 9); wf[y] = Math.min(1, Math.exp(l)); we[y] = Math.min(1, Math.exp(-l)); }
-        this.work += 2 * this.dpCost(H, p.cols[x].length);
+        this.work += 4 * this.dpCost(H, p.cols[x].length);
         const pl = this.samplePlacement(wf, we, p.cols[x], H, rng);
         if (pl) for (let y = 0; y < H; y++) g[y * W + x] = pl[y];
       }
@@ -1850,11 +1855,25 @@ class Solver {
       const r = this.exactFinish(g0);
       if (r) return r;
     } else {
-      // Phase A: BP-guided backtracking search (64% of budget).
-      this.budget = Math.min(totalBudget, this.work + Math.floor(totalBudget * 0.64));
-      const params = { batchCap: 150, threshold: 5.5, noise: 0, rng: mulberry32(this.seed) };
+      // Phase A: BP-guided backtracking search. Large puzzles split the phase between
+      // the narrow-batch and wide-batch parameter sets (each cracks a different subset
+      // of hard instances) and get 90% of the budget: the deep stage would rerun these
+      // same deterministic searches, so depth now is not duplicated work.
+      const large = W * H > 2600;
+      this.budget = Math.min(totalBudget, this.work + Math.floor(totalBudget * (large ? 0.6 : 0.64)));
+      const params = { batchCap: 40, threshold: 4.5, noise: 0, rng: mulberry32(this.seed) };
       const rA = this.searchBP(g0.slice(), new Set(), new Set(), this.mr0, this.mc0, this.prior0, 0, params);
       if (rA) return rA;
+      if (large) {
+        this.budget = Math.min(totalBudget, this.work + Math.floor(totalBudget * 0.3));
+        const params2 = { batchCap: 150, threshold: 5.5, noise: 0, rng: mulberry32(this.seed) };
+        const rA2 = this.searchBP(g0.slice(), new Set(), new Set(), this.mr0, this.mc0, this.prior0, 0, params2);
+        if (rA2) return rA2;
+      }
+      // Large puzzles: stop pass 1 here. The deep stage reruns this same search with a
+      // far larger budget, and pass 2 runs the other phases; spending the rest of the
+      // pass-1 budget now only shrinks the pool those stages share.
+      if (W * H > 2600) return this.best ?? g0;
       // Phase B: probing + DFS from root (next 10%).
       this.budget = Math.min(totalBudget, this.work + Math.floor(totalBudget * 0.10));
       const rB = this.exactFinish(g0);
@@ -1873,7 +1892,7 @@ class Solver {
   // Theory-CDCL SAT phase. Work is charged per conflict and per DP call (deterministic).
   satSolve(workShare) {
     if (!this.sat) this.sat = new TheorySolver(this.p, this.bpOk ? this.beliefs : null);
-    const CHARGE = 60000;
+    const CHARGE = 120000;
     const maxConflicts = Math.max(0, Math.floor(workShare / CHARGE));
     if (maxConflicts === 0) return null;
     const before = this.sat.conflicts;
@@ -1888,9 +1907,9 @@ class Solver {
   }
 
   // One deep plain searchBP attempt (deterministic path; depth is what matters).
-  deepSearchBP(amount) {
+  deepSearchBP(amount, batchCap = 40, threshold = 4.5) {
     this.budget = this.work + amount;
-    const params = { batchCap: 150, threshold: 5.5, noise: 0, rng: mulberry32(this.seed) };
+    const params = { batchCap, threshold, noise: 0, rng: mulberry32(this.seed) };
     return this.searchBP(this.g0.slice(), new Set(), new Set(), this.mr0, this.mc0, this.prior0, 0, params);
   }
 
@@ -1904,7 +1923,11 @@ class Solver {
     // the same deterministic search deeper instead of restarting a different one.
     const sbpShare = [0.50, 0.75, 0.85, 0.90][Math.min(round, 3)];
     this.budget = Math.min(totalBudget, this.work + Math.floor(extraBudget * sbpShare));
-    const params = { batchCap: 150, threshold: 5.5, noise: 0, rng: mulberry32(this.seed) };
+    // Alternate the wide-batch parameter set on odd rounds: it cracks a different
+    // subset of hard instances than the narrow-batch set.
+    const params = round % 2 === 1
+      ? { batchCap: 150, threshold: 5.5, noise: 0, rng: mulberry32(this.seed) }
+      : { batchCap: 40, threshold: 4.5, noise: 0, rng: mulberry32(this.seed) };
     const rA = this.searchBP(this.g0.slice(), new Set(), new Set(), this.mr0, this.mc0, this.prior0, 0, params);
     if (rA) return rA;
     // BP decimation with reinforcement (cheap when it fails; different fixed points per seed).
@@ -1998,13 +2021,13 @@ function gridText(puzzle, g) {
 
 // Budgets in DP work units (sum of L*(k+1) per DP). Two passes: pass 1 gives every puzzle a
 // base budget; pass 2 redistributes the remaining total to unsolved puzzles by area.
-const TOTAL_WORK = 700000000;
+const TOTAL_WORK = 1350000000;
 function budgetFor(puzzle) {
   const area = puzzle.W * puzzle.H;
-  if (area <= 700) return 8000000;
-  if (area <= 1200) return 16000000;
-  if (area <= 2600) return 45000000;
-  return 55000000;
+  if (area <= 700) return 10000000;
+  if (area <= 1200) return 25000000;
+  if (area <= 2600) return 60000000;
+  return 420000000;
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -2016,7 +2039,11 @@ const solvers = new Map();
 const grids = new Map();
 let totalUsed = 0;
 for (const { id, puzzle } of order) {
-  const solver = new Solver(puzzle, budgetFor(puzzle));
+  // Cap each pass-1 budget by a share of what remains, so four hard large puzzles
+  // cannot consume the whole pool before the deep stage runs.
+  const remaining = TOTAL_WORK - totalUsed;
+  const budget = Math.min(budgetFor(puzzle), Math.max(20000000, Math.floor(remaining * 0.5)));
+  const solver = new Solver(puzzle, budget);
   const g = solver.solve();
   solvers.set(id, solver);
   grids.set(id, g);
@@ -2025,14 +2052,20 @@ for (const { id, puzzle } of order) {
 let unsolved = order.filter(({ id }) => !solvers.get(id).verify(grids.get(id)));
 // Closest to solved first, so the pass-2 pool reaches the most finishable puzzles first.
 unsolved.sort((a, b) => solvers.get(a.id).bestUnknown / (a.puzzle.W * a.puzzle.H) - solvers.get(b.id).bestUnknown / (b.puzzle.W * b.puzzle.H));
-// Deep stage: one long plain searchBP attempt per unsolved puzzle (closest first).
-for (const { id } of unsolved) {
-  if (TOTAL_WORK - totalUsed < 150000000) break;
-  const solver = solvers.get(id);
-  const before = solver.work;
-  const g = solver.deepSearchBP(150000000);
-  totalUsed += solver.work - before;
-  if (g) grids.set(id, g);
+// Deep stage: one long plain searchBP attempt per unsolved puzzle (closest first),
+// then a second pass with the wider-batch parameter set, which cracks a different
+// subset of hard instances.
+for (const [cap, thr, amount] of [[40, 4.5, 450000000], [150, 5.5, 450000000]]) {
+  for (const { id } of unsolved) {
+    const poolLeft = TOTAL_WORK - totalUsed;
+    if (poolLeft < 60000000) break;
+    const solver = solvers.get(id);
+    if (solver.verify(grids.get(id))) continue;
+    const before = solver.work;
+    const g = solver.deepSearchBP(Math.min(amount, poolLeft), cap, thr);
+    totalUsed += solver.work - before;
+    if (g) grids.set(id, g);
+  }
 }
 unsolved = unsolved.filter(({ id }) => !solvers.get(id).verify(grids.get(id)));
 // Redistribute the remaining pool in rounds; work a solved puzzle did not use returns to the pool.
