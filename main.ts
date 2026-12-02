@@ -1860,14 +1860,19 @@ class Solver {
       // of hard instances) and get 90% of the budget: the deep stage would rerun these
       // same deterministic searches, so depth now is not duplicated work.
       const large = W * H > 2600;
-      this.budget = Math.min(totalBudget, this.work + Math.floor(totalBudget * (large ? 0.6 : 0.64)));
+      this.budget = Math.min(totalBudget, this.work + Math.floor(totalBudget * (large ? 0.5 : 0.64)));
       const params = { batchCap: 40, threshold: 4.5, noise: 0, rng: mulberry32(this.seed) };
+      this.bestUnknown = Infinity;
       const rA = this.searchBP(g0.slice(), new Set(), new Set(), this.mr0, this.mc0, this.prior0, 0, params);
+      this.bu40 = this.bestUnknown; const best40 = this.best;
       if (rA) return rA;
       if (large) {
-        this.budget = Math.min(totalBudget, this.work + Math.floor(totalBudget * 0.3));
+        this.budget = Math.min(totalBudget, this.work + Math.floor(totalBudget * 0.5));
         const params2 = { batchCap: 150, threshold: 5.5, noise: 0, rng: mulberry32(this.seed) };
+        this.bestUnknown = Infinity;
         const rA2 = this.searchBP(g0.slice(), new Set(), new Set(), this.mr0, this.mc0, this.prior0, 0, params2);
+        this.bu150 = this.bestUnknown;
+        if (this.bu150 >= this.bu40) { this.bestUnknown = this.bu40; this.best = best40; }
         if (rA2) return rA2;
       }
       // Large puzzles: stop pass 1 here. The deep stage reruns this same search with a
@@ -1911,6 +1916,26 @@ class Solver {
     this.budget = this.work + amount;
     const params = { batchCap, threshold, noise: 0, rng: mulberry32(this.seed) };
     return this.searchBP(this.g0.slice(), new Set(), new Set(), this.mr0, this.mc0, this.prior0, 0, params);
+  }
+
+  // Deep searchBP from a noise-perturbed BP fixed point. The plain BP fixed point
+  // can trap the search on hard instances; perturbing the messages by +-0.6 breaks
+  // the trap, and different perturbation seeds crack different instances.
+  deepVariant(amount, rounds, damping, pseed, amp) {
+    if (!this.bpOk) return null;
+    const mr = new Float64Array(this.W * this.H), mc = new Float64Array(this.W * this.H), prior = new Float64Array(this.W * this.H);
+    this.budget = this.work + amount + 60000000;
+    if (this.runBP(this.g0, mr, mc, rounds, damping, prior, 0) === 'contradiction') return null;
+    this.budget = this.work + amount;
+    if (amp > 0) {
+      const rng = mulberry32(pseed);
+      for (let c = 0; c < mr.length; c++) { mr[c] += (rng() - 0.5) * amp; mc[c] += (rng() - 0.5) * amp; }
+    }
+    // Cold cache: warm-cache discount charging shifts budget cutoffs inside the
+    // search; cold-cache charging reproduces the standalone exploration.
+    this.cache.clear();
+    const params = { batchCap: 40, threshold: 4.5, noise: 0, rng: mulberry32(this.seed) };
+    return this.searchBP(this.g0.slice(), new Set(), new Set(), mr, mc, prior, 0, params);
   }
 
   // Pass 2: extra attempts with a fresh budget (called only when pass 1 failed).
@@ -2021,13 +2046,13 @@ function gridText(puzzle, g) {
 
 // Budgets in DP work units (sum of L*(k+1) per DP). Two passes: pass 1 gives every puzzle a
 // base budget; pass 2 redistributes the remaining total to unsolved puzzles by area.
-const TOTAL_WORK = 1350000000;
+const TOTAL_WORK = 1750000000;
 function budgetFor(puzzle) {
   const area = puzzle.W * puzzle.H;
   if (area <= 700) return 10000000;
   if (area <= 1200) return 25000000;
   if (area <= 2600) return 60000000;
-  return 420000000;
+  return 160000000;
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -2049,24 +2074,78 @@ for (const { id, puzzle } of order) {
   grids.set(id, g);
   totalUsed += solver.work;
 }
+// Write valid-format outputs as soon as pass 1 finishes, and refresh them after
+// each stage, so a wall-clock kill can never leave an instance missing.
+function writeAll() {
+  for (const { id, puzzle } of puzzles) {
+    const solver = solvers.get(id);
+    let g = grids.get(id);
+    if (!g) continue;
+    if (!solver.verify(g)) g = fillFallback(puzzle, g);
+    mkdirSync(join(O, id), { recursive: true });
+    writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, g));
+  }
+}
+writeAll();
 let unsolved = order.filter(({ id }) => !solvers.get(id).verify(grids.get(id)));
 // Closest to solved first, so the pass-2 pool reaches the most finishable puzzles first.
 unsolved.sort((a, b) => solvers.get(a.id).bestUnknown / (a.puzzle.W * a.puzzle.H) - solvers.get(b.id).bestUnknown / (b.puzzle.W * b.puzzle.H));
 // Deep stage: one long plain searchBP attempt per unsolved puzzle (closest first),
 // then a second pass with the wider-batch parameter set, which cracks a different
 // subset of hard instances.
-for (const [cap, thr, amount] of [[40, 4.5, 450000000], [150, 5.5, 450000000]]) {
-  for (const { id } of unsolved) {
-    const poolLeft = TOTAL_WORK - totalUsed;
-    if (poolLeft < 60000000) break;
-    const solver = solvers.get(id);
-    if (solver.verify(grids.get(id))) continue;
+// Per-puzzle portfolio: method order follows the pass-1 phase signal (which
+// parameter set got closer), so the method most likely to crack the instance
+// runs first with a cap above its observed solving depth.
+const pertFirst = [
+  (solver, amount) => solver.deepVariant(amount, 14, 0.3, 11, 1.2),
+  (solver, amount) => solver.deepVariant(amount, 80, 0.5, 0, 0),
+  (solver, amount) => solver.deepSearchBP(amount, 150, 5.5),
+  (solver, amount) => solver.deepSearchBP(amount, 40, 4.5),
+  (solver, amount) => solver.deepVariant(amount, 20, 0.3, 22, 1.2),
+  (solver, amount) => solver.deepVariant(amount, 10, 0.3, 22, 1.2),
+];
+const wideFirst = [
+  (solver, amount) => solver.deepSearchBP(amount, 150, 5.5),
+  (solver, amount) => solver.deepVariant(amount, 14, 0.3, 11, 1.2),
+  (solver, amount) => solver.deepVariant(amount, 80, 0.5, 0, 0),
+  (solver, amount) => solver.deepSearchBP(amount, 40, 4.5),
+  (solver, amount) => solver.deepVariant(amount, 20, 0.3, 22, 1.2),
+  (solver, amount) => solver.deepVariant(amount, 10, 0.3, 22, 1.2),
+];
+const bp80First = [
+  (solver, amount) => solver.deepVariant(amount, 80, 0.5, 0, 0),
+  (solver, amount) => solver.deepVariant(amount, 14, 0.3, 11, 1.2),
+  (solver, amount) => solver.deepSearchBP(amount, 150, 5.5),
+  (solver, amount) => solver.deepSearchBP(amount, 40, 4.5),
+  (solver, amount) => solver.deepVariant(amount, 20, 0.3, 22, 1.2),
+  (solver, amount) => solver.deepVariant(amount, 10, 0.3, 22, 1.2),
+];
+const deepCapsPert = [450000000, 450000000, 700000000, 500000000, 450000000, 350000000];
+const deepCapsWide = [700000000, 450000000, 450000000, 500000000, 450000000, 350000000];
+const deepCapsBp80 = [500000000, 450000000, 700000000, 500000000, 450000000, 350000000];
+for (let ui = 0; ui < unsolved.length; ui++) {
+  const { id } = unsolved[ui];
+  const solver = solvers.get(id);
+  if (solver.verify(grids.get(id))) continue;
+  const poolLeft = TOTAL_WORK - totalUsed;
+  if (poolLeft < 100000000) break;
+  const remainingPuzzles = unsolved.length - ui;
+  const puzzleCap = remainingPuzzles === 1 ? poolLeft : Math.floor(poolLeft * 0.62);
+  const ratio = solver.bu150 !== undefined && solver.bu40 ? solver.bu150 / solver.bu40 : 1;
+  const order = ratio < 0.3 ? wideFirst : ratio > 0.55 ? bp80First : pertFirst;
+  const deepCaps = ratio < 0.3 ? deepCapsWide : ratio > 0.55 ? deepCapsBp80 : deepCapsPert;
+  let spent = 0;
+  for (let pi = 0; pi < order.length && spent < puzzleCap; pi++) {
+    const amount = Math.min(deepCaps[pi], puzzleCap - spent);
+    if (amount < 80000000) break;
     const before = solver.work;
-    const g = solver.deepSearchBP(Math.min(amount, poolLeft), cap, thr);
+    const g = order[pi](solver, amount);
+    spent += solver.work - before;
     totalUsed += solver.work - before;
-    if (g) grids.set(id, g);
+    if (g) { grids.set(id, g); break; }
   }
 }
+writeAll();
 unsolved = unsolved.filter(({ id }) => !solvers.get(id).verify(grids.get(id)));
 // Redistribute the remaining pool in rounds; work a solved puzzle did not use returns to the pool.
 // Each round focuses 65% of the pool on one unsolved puzzle (rotating), so deep searches
@@ -2092,6 +2171,7 @@ for (let round = 0; round < 4 && unsolved.length > 0 && totalUsed < TOTAL_WORK; 
     if (totalUsed >= TOTAL_WORK) break;
   }
   unsolved = still;
+  writeAll();
 }
 for (const { id, puzzle } of puzzles) {
   const solver = solvers.get(id);
