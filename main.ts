@@ -1921,6 +1921,111 @@ class Solver {
   // Deep searchBP from a noise-perturbed BP fixed point. The plain BP fixed point
   // can trap the search on hard instances; perturbing the messages by +-0.6 breaks
   // the trap, and different perturbation seeds crack different instances.
+  // Survey-propagation root messages: warning probabilities per line/cell,
+  // converted to log-odds messages for searchBP. SP polarization stays strong
+  // on weak-propagation instances where BP beliefs wash out. The weighted DP
+  // below intentionally mirrors the reference implementation's arithmetic
+  // order: SP iteration is chaotic near its fixed point, so floating-point
+  // summation order changes which basin the messages land in.
+  spLineWeights(clueRaw, wF, wE, fixed, wFill, wEmpty) {
+    const L = wF.length;
+    const k = clueRaw.length === 1 && clueRaw[0] === 0 ? 0 : clueRaw.length;
+    const clue = clueRaw;
+    const maxRun = k ? Math.max(...clue) : 0;
+    const S = (k + 1) * (maxRun + 1);
+    const idx = (j, r) => j * (maxRun + 1) + r;
+    const fw = new Float64Array((L + 1) * S), bw = new Float64Array((L + 1) * S);
+    fw[idx(0, 0)] = 1;
+    for (let i = 0; i < L; i++) {
+      const base = i * S, nb = (i + 1) * S;
+      for (let j = 0; j <= k; j++) for (let r = 0; r <= maxRun; r++) {
+        const v = fw[base + idx(j, r)]; if (!v) continue;
+        if (fixed[i] !== FIL) {
+          if (r === 0) fw[nb + idx(j, 0)] += v * wE[i];
+          else if (j < k && r === clue[j]) fw[nb + idx(j + 1, 0)] += v * wE[i];
+        }
+        if (fixed[i] !== EMP && j < k && r < clue[j]) fw[nb + idx(j, r + 1)] += v * wF[i];
+      }
+    }
+    const lb = L * S;
+    if (k === 0) bw[lb + idx(0, 0)] = 1;
+    else { bw[lb + idx(k, 0)] = 1; bw[lb + idx(k - 1, clue[k - 1])] = 1; }
+    for (let i = L - 1; i >= 0; i--) {
+      const base = i * S, nb = (i + 1) * S;
+      for (let j = 0; j <= k; j++) for (let r = 0; r <= maxRun; r++) {
+        const v = bw[nb + idx(j, r)]; if (!v) continue;
+        if (fixed[i] !== FIL && r === 0) { bw[base + idx(j, 0)] += v * wE[i]; if (j > 0) bw[base + idx(j - 1, clue[j - 1])] += v * wE[i]; }
+        if (fixed[i] !== EMP && r > 0) bw[base + idx(j, r - 1)] += v * wF[i];
+      }
+    }
+    for (let i = 0; i < L; i++) {
+      const base = i * S, nb = (i + 1) * S;
+      let wf = 0, we = 0;
+      for (let j = 0; j <= k; j++) for (let r = 0; r <= maxRun; r++) {
+        const v = fw[base + idx(j, r)]; if (!v) continue;
+        if (fixed[i] !== FIL) {
+          if (r === 0) we += v * wE[i] * bw[nb + idx(j, 0)];
+          else if (j < k && r === clue[j]) we += v * wE[i] * bw[nb + idx(j + 1, 0)];
+        }
+        if (fixed[i] !== EMP && j < k && r < clue[j]) wf += v * wF[i] * bw[nb + idx(j, r + 1)];
+      }
+      wFill[i] = wf; wEmpty[i] = we;
+    }
+  }
+
+  spMessages(rounds) {
+    const { W, H, p } = this;
+    const N = W * H;
+    const etaRF = new Float64Array(N), etaRE = new Float64Array(N);
+    const etaCF = new Float64Array(N), etaCE = new Float64Array(N);
+    const nRF = new Float64Array(N), nRE = new Float64Array(N);
+    const nCF = new Float64Array(N), nCE = new Float64Array(N);
+    const wF = new Float64Array(70), wE = new Float64Array(70), fx = new Int8Array(70);
+    const wFill = new Float64Array(70), wEmpty = new Float64Array(70);
+    const g = this.g0;
+    for (let round = 0; round < rounds; round++) {
+      nRF.fill(0); nRE.fill(0); nCF.fill(0); nCE.fill(0);
+      let maxChange = 0;
+      for (let y = 0; y < H; y++) {
+        if (this.work >= this.budget) return null;
+        for (let x = 0; x < W; x++) { const c = y * W + x; fx[x] = g[c]; wF[x] = 1 - etaCE[c]; wE[x] = 1 - etaCF[c]; }
+        this.work += 4 * this.dpCost(W, p.rows[y].length);
+        this.spLineWeights(p.rows[y], wF.subarray(0, W), wE.subarray(0, W), fx.subarray(0, W), wFill, wEmpty);
+        for (let x = 0; x < W; x++) { const c = y * W + x; const t = wFill[x] + wEmpty[x]; if (t > 0) { nRF[c] = wFill[x] / t; nRE[c] = wEmpty[x] / t; } }
+      }
+      for (let x = 0; x < W; x++) {
+        if (this.work >= this.budget) return null;
+        for (let y = 0; y < H; y++) { const c = y * W + x; fx[y] = g[c]; wF[y] = 1 - etaRE[c]; wE[y] = 1 - etaRF[c]; }
+        this.work += 4 * this.dpCost(H, p.cols[x].length);
+        this.spLineWeights(p.cols[x], wF.subarray(0, H), wE.subarray(0, H), fx.subarray(0, H), wFill, wEmpty);
+        for (let y = 0; y < H; y++) { const c = y * W + x; const t = wFill[y] + wEmpty[y]; if (t > 0) { nCF[c] = wFill[y] / t; nCE[c] = wEmpty[y] / t; } }
+      }
+      for (let c = 0; c < N; c++) {
+        maxChange = Math.max(maxChange, Math.abs(nRF[c] - etaRF[c]), Math.abs(nCF[c] - etaCF[c]));
+        etaRF[c] += (nRF[c] - etaRF[c]) * 0.5; etaRE[c] += (nRE[c] - etaRE[c]) * 0.5;
+        etaCF[c] += (nCF[c] - etaCF[c]) * 0.5; etaCE[c] += (nCE[c] - etaCE[c]) * 0.5;
+      }
+      if (maxChange < 1e-4) break;
+    }
+    const mr = new Float64Array(N), mc = new Float64Array(N), prior = new Float64Array(N);
+    for (let c = 0; c < N; c++) {
+      mr[c] = clamp(Math.log((etaRF[c] + 1e-6) / (etaRE[c] + 1e-6)), -8, 8);
+      mc[c] = clamp(Math.log((etaCF[c] + 1e-6) / (etaCE[c] + 1e-6)), -8, 8);
+    }
+    return [mr, mc, prior];
+  }
+
+  deepSP(amount) {
+    if (!this.bpOk) return null;
+    this.budget = this.work + amount + 60000000;
+    const msgs = this.spMessages(60);
+    if (!msgs) return null;
+    this.budget = this.work + amount;
+    this.cache.clear();
+    const params = { batchCap: 40, threshold: 4.5, noise: 0, rng: mulberry32(this.seed) };
+    return this.searchBP(this.g0.slice(), new Set(), new Set(), msgs[0], msgs[1], msgs[2], 0, params);
+  }
+
   deepVariant(amount, rounds, damping, pseed, amp) {
     if (!this.bpOk) return null;
     const mr = new Float64Array(this.W * this.H), mc = new Float64Array(this.W * this.H), prior = new Float64Array(this.W * this.H);
@@ -2113,6 +2218,7 @@ const wideFirst = [
   (solver, amount) => solver.deepVariant(amount, 10, 0.3, 22, 1.2),
 ];
 const bp80First = [
+  (solver, amount) => solver.deepSP(amount),
   (solver, amount) => solver.deepVariant(amount, 80, 0.5, 0, 0),
   (solver, amount) => solver.deepVariant(amount, 14, 0.3, 11, 1.2),
   (solver, amount) => solver.deepSearchBP(amount, 150, 5.5),
@@ -2122,7 +2228,7 @@ const bp80First = [
 ];
 const deepCapsPert = [450000000, 450000000, 700000000, 500000000, 450000000, 350000000];
 const deepCapsWide = [700000000, 450000000, 450000000, 500000000, 450000000, 350000000];
-const deepCapsBp80 = [500000000, 450000000, 700000000, 500000000, 450000000, 350000000];
+const deepCapsBp80 = [500000000, 450000000, 450000000, 700000000, 500000000, 450000000, 350000000];
 for (let ui = 0; ui < unsolved.length; ui++) {
   const { id } = unsolved[ui];
   const solver = solvers.get(id);
